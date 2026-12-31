@@ -35,6 +35,9 @@ interface OfflinePanelProps {
   onFocusPack: (pack: OfflineAreaPack) => void;
   onDeletePack: (id: string) => void;
   onImportBackup: (data: {waypoints?: Waypoint[]; routes?: SavedRoute[]}) => void;
+  gpsPermission: 'granted' | 'prompt' | 'denied' | 'unsupported' | 'unknown';
+  notificationPermission: 'granted' | 'default' | 'denied' | 'unsupported';
+  onRequestAllPermissions: () => void;
 }
 
 export const OfflinePanel: React.FC<OfflinePanelProps> = ({
@@ -52,6 +55,9 @@ export const OfflinePanel: React.FC<OfflinePanelProps> = ({
   onFocusPack,
   onDeletePack,
   onImportBackup,
+  gpsPermission,
+  notificationPermission,
+  onRequestAllPermissions,
 }) => {
   const {isInstallable, isInstalled, isIOS, install} = usePWAInstall();
   const [packName, setPackName] = useState('');
@@ -203,6 +209,78 @@ export const OfflinePanel: React.FC<OfflinePanelProps> = ({
           </div>
         </section>
       )}
+
+      {/* Permissions Status & One-Tap Request */}
+      <section className="border-t border-slate-200 pt-5 dark:border-slate-800">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Permissões do aplicativo
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Necessárias para GPS, rotas e alertas de tempestade
+            </p>
+          </div>
+          {(gpsPermission !== 'granted' || notificationPermission !== 'granted') && (
+            <button
+              type="button"
+              onClick={onRequestAllPermissions}
+              className="min-h-[36px] shrink-0 rounded-lg bg-cyan-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-cyan-800 whitespace-nowrap"
+            >
+              Permitir
+            </button>
+          )}
+        </div>
+        <div className="mt-3 divide-y divide-slate-200/80 text-xs dark:divide-slate-800">
+          <div className="flex items-center justify-between py-2">
+            <span className="text-slate-700 dark:text-slate-300">Localização GPS</span>
+            <span
+              className={`font-medium ${
+                gpsPermission === 'granted'
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : gpsPermission === 'denied'
+                    ? 'text-rose-700 dark:text-rose-400'
+                    : 'text-amber-700 dark:text-amber-400'
+              }`}
+            >
+              {gpsPermission === 'granted'
+                ? 'Permitida'
+                : gpsPermission === 'denied'
+                  ? 'Bloqueada'
+                  : gpsPermission === 'unsupported'
+                    ? 'Indisponível'
+                    : 'Pendente'}
+            </span>
+          </div>
+          <div className="flex items-center justify-between py-2">
+            <span className="text-slate-700 dark:text-slate-300">Notificações</span>
+            <span
+              className={`font-medium ${
+                notificationPermission === 'granted'
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : notificationPermission === 'denied'
+                    ? 'text-rose-700 dark:text-rose-400'
+                    : 'text-amber-700 dark:text-amber-400'
+              }`}
+            >
+              {notificationPermission === 'granted'
+                ? 'Permitida'
+                : notificationPermission === 'denied'
+                  ? 'Bloqueada'
+                  : notificationPermission === 'unsupported'
+                    ? 'Indisponível'
+                    : 'Pendente'}
+            </span>
+          </div>
+        </div>
+        {(gpsPermission === 'denied' ||
+          notificationPermission === 'denied' ||
+          notificationPermission === 'unsupported') && (
+          <p className="mt-2 rounded-lg bg-slate-100/80 p-2.5 text-[11px] leading-relaxed text-slate-600 dark:bg-slate-800/70 dark:text-slate-300">
+            Para habilitar Localização e Notificações no Android: gere o APK novamente usando <code>android/app/src/main/AndroidManifest.xml</code> (<code>ACCESS_FINE_LOCATION</code>, <code>ACCESS_COARSE_LOCATION</code> e <code>POST_NOTIFICATIONS</code>) e <code>MainActivity.java</code>. Em apps do PWABuilder, libere também em <strong>Configurações → Apps → Chrome → Permissões</strong>.
+          </p>
+        )}
+      </section>
 
       {/* Units preference */}
       <section className="flex items-center justify-between border-t border-slate-200 pt-5 dark:border-slate-800">

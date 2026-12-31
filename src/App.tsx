@@ -28,6 +28,7 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
+import {GpsIssueType, GpsPromptDialog} from './components/GpsPromptDialog';
 import {MoonGlyph} from './components/MoonGlyph';
 import {OfflinePanel} from './components/OfflinePanel';
 import {OfflineVectorChart} from './components/OfflineVectorChart';
@@ -64,6 +65,15 @@ import {
 } from './utils/geo';
 import {getMoonPhaseInfo} from './utils/moon';
 import {
+  getNativeLocationPermission,
+  getNotificationPermission,
+  openNativeAppSettings,
+  openNativeNotificationSettings,
+  requestNativeAndroidPermissions,
+  requestNotificationPermission,
+  sendCalhaNotification,
+} from './utils/notifications';
+import {
   fetchLiveWeather,
   getCachedWeather,
   getPressureTrendLabel,
@@ -74,6 +84,7 @@ const STORAGE_ROUTES = 'calha_routes_v1';
 const STORAGE_PACKS = 'calha_offline_packs_v1';
 const STORAGE_UNIT = 'calha_unit_v1';
 const STORAGE_THEME = 'calha_theme_v1';
+const STORAGE_LAST_GPS = 'calha_last_gps_v1';
 
 // Default neutral camera center (Rio Negro / Solimões confluence) used only before live GPS fixes
 const DEFAULT_CENTER: LatLng = {lat: -3.133, lng: -59.904};
@@ -128,11 +139,22 @@ export default function App() {
   const [routes, setRoutes] = useState<SavedRoute[]>(() => loadJson(STORAGE_ROUTES, []));
   const [packs, setPacks] = useState<OfflineAreaPack[]>(() => loadJson(STORAGE_PACKS, []));
 
+  const lastSavedGps = useMemo(() => loadJson<LatLng | null>(STORAGE_LAST_GPS, null), []);
   const [gps, setGps] = useState<GpsReading | null>(null);
   const [gpsError, setGpsError] = useState<string | null>(null);
-  const [center, setCenter] = useState<LatLng>(DEFAULT_CENTER);
+  const [gpsIssue, setGpsIssue] = useState<GpsIssueType | null>(null);
+  const [gpsPromptDismissed, setGpsPromptDismissed] = useState(false);
+  const [gpsPermission, setGpsPermission] = useState<'granted' | 'prompt' | 'denied' | 'unsupported' | 'unknown'>(
+    () => getNativeLocationPermission() || 'unknown',
+  );
+  const [notificationPermission, setNotificationPermission] = useState<'granted' | 'default' | 'denied' | 'unsupported'>(
+    () => getNotificationPermission(),
+  );
+  const notifiedAlertIdsRef = useRef<Record<string, boolean>>({});
+  const [center, setCenter] = useState<LatLng>(lastSavedGps || DEFAULT_CENTER);
   const [cameraRequest, setCameraRequest] = useState<CameraRequest | null>(null);
   const nonceRef = useRef(1);
+  const watchIdRef = useRef<number | null>(null);
   const initialGpsCenteredRef = useRef(false);
 
   const [weather, setWeather] = useState<WeatherSnapshot | null>(() => getCachedWeather());
@@ -221,48 +243,197 @@ export default function App() {
     window.history.replaceState(null, '', window.location.pathname + window.location.search);
   }, [requestCamera, showToast]);
 
-  // Live GPS Tracking (No sonar — strictly GPS)
-  useEffect(() => {
+  // Live GPS Tracking (Strictly GPS — no sonar; never blocks on stale Permissions API 'denied')
+  const applyGpsPosition = useCallback(
+    (pos: GeolocationPosition) => {
+      setGpsPermission('granted');
+      setGpsIssue(null);
+      setGpsPromptDismissed(false);
+      setGpsError(null);
+      const reading: GpsReading = {
+        lat: pos.coords.latitude,
+        lng: pos.coords.longitude,
+        accuracyMeters: Number.isFinite(pos.coords.accuracy) ? pos.coords.accuracy : null,
+        speedMps: Number.isFinite(pos.coords.speed) ? pos.coords.speed : null,
+        headingDeg: Number.isFinite(pos.coords.heading) ? pos.coords.heading : null,
+        altitudeMeters: Number.isFinite(pos.coords.altitude) ? pos.coords.altitude : null,
+        timestamp: pos.timestamp,
+      };
+      setGps(reading);
+      try {
+        localStorage.setItem(STORAGE_LAST_GPS, JSON.stringify({lat: reading.lat, lng: reading.lng}));
+      } catch {
+        // Ignore storage quota errors
+      }
+
+      if (!initialGpsCenteredRef.current) {
+        initialGpsCenteredRef.current = true;
+        requestCamera({lat: reading.lat, lng: reading.lng}, 14);
+      }
+    },
+    [requestCamera],
+  );
+
+  const handleGpsError = useCallback(
+    (err: GeolocationPositionError, allowFallback: boolean, onFallbackFail?: () => void) => {
+      const msg = (err.message || '').toLowerCase();
+      if (msg.includes('permissions policy') || msg.includes('disabled in this document')) {
+        setGpsPermission('denied');
+        setGpsIssue('policy');
+        setGpsError('Localização bloqueada pela janela de visualização.');
+        return;
+      }
+
+      if (err.code === err.PERMISSION_DENIED) {
+        setGpsPermission('denied');
+        setGpsIssue('denied');
+        setGpsError('Permissão de GPS bloqueada no navegador ou Android.');
+        return;
+      }
+
+      // Automatic low-accuracy network/fused fallback on Android when GPS lock takes longer
+      if (allowFallback && (err.code === err.POSITION_UNAVAILABLE || err.code === err.TIMEOUT)) {
+        setGpsError('Aguardando sinal de localização…');
+        navigator.geolocation.getCurrentPosition(
+          applyGpsPosition,
+          () => {
+            setGpsIssue('disabled');
+            setGpsError('GPS desligado ou sem sinal de satélite.');
+            onFallbackFail?.();
+          },
+          {
+            enableHighAccuracy: false,
+            maximumAge: 60000,
+            timeout: 20000,
+          },
+        );
+        return;
+      }
+
+      setGpsIssue('disabled');
+      setGpsError('GPS desligado ou sem sinal de satélite.');
+      onFallbackFail?.();
+    },
+    [applyGpsPosition],
+  );
+
+  const startGpsWatch = useCallback(() => {
     if (!('geolocation' in navigator)) {
+      setGpsPermission('unsupported');
+      setGpsIssue('unsupported');
       setGpsError('Este aparelho não oferece suporte a GPS.');
       return;
     }
 
-    const watchId = navigator.geolocation.watchPosition(
-      (pos) => {
-        setGpsError(null);
-        const reading: GpsReading = {
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-          accuracyMeters: Number.isFinite(pos.coords.accuracy) ? pos.coords.accuracy : null,
-          speedMps: Number.isFinite(pos.coords.speed) ? pos.coords.speed : null,
-          headingDeg: Number.isFinite(pos.coords.heading) ? pos.coords.heading : null,
-          altitudeMeters: Number.isFinite(pos.coords.altitude) ? pos.coords.altitude : null,
-          timestamp: pos.timestamp,
-        };
-        setGps(reading);
+    if (watchIdRef.current !== null) {
+      navigator.geolocation.clearWatch(watchIdRef.current);
+      watchIdRef.current = null;
+    }
 
-        if (!initialGpsCenteredRef.current) {
-          initialGpsCenteredRef.current = true;
-          requestCamera({lat: reading.lat, lng: reading.lng}, 14);
-        }
-      },
-      (err) => {
-        if (err.code === err.PERMISSION_DENIED) {
-          setGpsError('Permissão de GPS negada. Ative a localização para navegar.');
-        } else {
-          setGpsError('Buscando sinal de satélite GPS…');
-        }
-      },
+    // Immediate synchronous request triggers WebView prompt and preserves user gesture context
+    navigator.geolocation.getCurrentPosition(
+      applyGpsPosition,
+      (err) => handleGpsError(err, true),
       {
         enableHighAccuracy: true,
-        maximumAge: 4000,
-        timeout: 15000,
+        maximumAge: 15000,
+        timeout: 12000,
       },
     );
 
-    return () => navigator.geolocation.clearWatch(watchId);
-  }, [requestCamera]);
+    watchIdRef.current = navigator.geolocation.watchPosition(
+      applyGpsPosition,
+      (err) => handleGpsError(err, false),
+      {
+        enableHighAccuracy: true,
+        maximumAge: 5000,
+        timeout: 20000,
+      },
+    );
+  }, [applyGpsPosition, handleGpsError]);
+
+  useEffect(() => {
+    if (!('geolocation' in navigator)) {
+      setGpsPermission('unsupported');
+      setGpsIssue('unsupported');
+      setGpsError('Este aparelho não oferece suporte a GPS.');
+      return;
+    }
+
+    let permStatus: PermissionStatus | null = null;
+    let active = true;
+
+    startGpsWatch();
+
+    const observePermission = async () => {
+      const nativeState = getNativeLocationPermission();
+      if (nativeState) {
+        setGpsPermission(nativeState);
+      }
+
+      if ('permissions' in navigator && navigator.permissions?.query) {
+        try {
+          permStatus = await navigator.permissions.query({name: 'geolocation'});
+          if (!active) return;
+          setGpsPermission(getNativeLocationPermission() || permStatus.state);
+
+          permStatus.onchange = () => {
+            if (!active || !permStatus) return;
+            const nextState = getNativeLocationPermission() || permStatus.state;
+            setGpsPermission(nextState);
+            if (nextState === 'granted' || nextState === 'prompt') {
+              setGpsIssue(null);
+              setGpsPromptDismissed(false);
+              startGpsWatch();
+            } else if (nextState === 'denied') {
+              setGpsIssue('denied');
+              setGpsError('Permissão de GPS bloqueada no navegador ou Android.');
+            }
+          };
+        } catch {
+          // Permissions API unavailable in some Android WebViews
+        }
+      }
+    };
+
+    const handleNativeGrant = () => {
+      const nativeLoc = getNativeLocationPermission();
+      if (nativeLoc) setGpsPermission(nativeLoc);
+      setNotificationPermission(getNotificationPermission());
+      setGpsIssue(null);
+      setGpsPromptDismissed(false);
+      startGpsWatch();
+    };
+
+    observePermission();
+    window.addEventListener('calha-permission-granted', handleNativeGrant);
+
+    return () => {
+      active = false;
+      window.removeEventListener('calha-permission-granted', handleNativeGrant);
+      if (permStatus) permStatus.onchange = null;
+      if (watchIdRef.current !== null) {
+        navigator.geolocation.clearWatch(watchIdRef.current);
+        watchIdRef.current = null;
+      }
+    };
+  }, [startGpsWatch]);
+
+  // Always re-check GPS & notification permissions when returning from background or Android Settings
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        const nativeLoc = getNativeLocationPermission();
+        if (nativeLoc) setGpsPermission(nativeLoc);
+        setNotificationPermission(getNotificationPermission());
+        if (gpsPermission !== 'unsupported') {
+          startGpsWatch();
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, [gpsPermission, startGpsWatch]);
 
   // Append live GPS points when recording track
   useEffect(() => {
@@ -293,6 +464,18 @@ export default function App() {
       try {
         const snapshot = await fetchLiveWeather(coord.lat, coord.lng);
         setWeather(snapshot);
+        if (getNotificationPermission() === 'granted') {
+          snapshot.alerts.forEach((alert) => {
+            if (!notifiedAlertIdsRef.current[alert.id]) {
+              notifiedAlertIdsRef.current[alert.id] = true;
+              void sendCalhaNotification(
+                `Calha · ${alert.title}`,
+                alert.description || alert.instruction || 'Verifique os detalhes meteorológicos no aplicativo.',
+                `calha-storm-${alert.id}`,
+              );
+            }
+          });
+        }
       } catch (err) {
         setWeatherError(
           err instanceof Error
@@ -357,26 +540,28 @@ export default function App() {
       requestCamera({lat: gps.lat, lng: gps.lng}, 15);
       return;
     }
-    if ('geolocation' in navigator) {
-      navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          const reading: GpsReading = {
-            lat: pos.coords.latitude,
-            lng: pos.coords.longitude,
-            accuracyMeters: Number.isFinite(pos.coords.accuracy) ? pos.coords.accuracy : null,
-            speedMps: Number.isFinite(pos.coords.speed) ? pos.coords.speed : null,
-            headingDeg: Number.isFinite(pos.coords.heading) ? pos.coords.heading : null,
-            altitudeMeters: Number.isFinite(pos.coords.altitude) ? pos.coords.altitude : null,
-            timestamp: pos.timestamp,
-          };
-          setGps(reading);
-          setGpsError(null);
-          requestCamera({lat: reading.lat, lng: reading.lng}, 15);
-        },
-        () => showToast('Ative o GPS do dispositivo para centralizar sua posição.'),
-        {enableHighAccuracy: true, timeout: 10000},
-      );
+    if (!('geolocation' in navigator)) {
+      setGpsPermission('unsupported');
+      setGpsIssue('unsupported');
+      showToast('Este aparelho não oferece suporte a GPS.');
+      return;
     }
+    setGpsPromptDismissed(false);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        applyGpsPosition(pos);
+        requestCamera({lat: pos.coords.latitude, lng: pos.coords.longitude}, 15);
+      },
+      (err) => {
+        handleGpsError(err, true, () => {
+          showToast('Ative o GPS do dispositivo para centralizar sua posição.');
+        });
+        if (err.code === err.PERMISSION_DENIED) {
+          showToast('Libere a permissão de Localização nas configurações.');
+        }
+      },
+      {enableHighAccuracy: true, maximumAge: 15000, timeout: 10000},
+    );
   };
 
   const handleSaveWaypoint = (wp: Waypoint) => {
@@ -449,6 +634,28 @@ export default function App() {
     if (Array.isArray(data.routes)) setRoutes(data.routes);
     showToast('Registros restaurados.');
   };
+
+  const handleRequestAllPermissions = useCallback(() => {
+    setGpsPromptDismissed(false);
+    if (requestNativeAndroidPermissions()) {
+      startGpsWatch();
+      showToast('Solicitação de permissões do Android enviada.');
+      return;
+    }
+    startGpsWatch();
+    if (gpsPermission === 'denied' && openNativeAppSettings()) {
+      showToast('Abrindo configurações de localização do Android.');
+      return;
+    }
+    if (notificationPermission === 'denied' && openNativeNotificationSettings()) {
+      showToast('Abrindo configurações de notificação do Android.');
+      return;
+    }
+    void requestNotificationPermission().then((result) => {
+      setNotificationPermission(result);
+    });
+    showToast('Solicitação de permissões enviada.');
+  }, [startGpsWatch, gpsPermission, notificationPermission, showToast]);
 
   const pressureIsDropping =
     weather?.pressureTrend === 'caindo' || weather?.pressureTrend === 'caindo_rapido';
@@ -664,6 +871,9 @@ export default function App() {
                 }}
                 onDeletePack={(id) => setPacks((prev) => prev.filter((p) => p.id !== id))}
                 onImportBackup={handleImportBackup}
+                gpsPermission={gpsPermission}
+                notificationPermission={notificationPermission}
+                onRequestAllPermissions={handleRequestAllPermissions}
               />
             )}
           </aside>
@@ -759,13 +969,30 @@ export default function App() {
             </button>
 
             {/* Real-time GPS coordinates line */}
-            <div className="pointer-events-auto rounded-lg border border-slate-200/80 bg-white/85 px-2.5 py-1 font-mono text-[10px] text-slate-600 tabular-nums shadow-xs backdrop-blur-md dark:border-slate-700/80 dark:bg-slate-900/82 dark:text-slate-300">
-              {gps
-                ? `${formatCoords(gps.lat, gps.lng)}${
-                    gps.accuracyMeters ? ` · ±${Math.round(gps.accuracyMeters)} m` : ''
-                  }`
-                : gpsError || `Centro: ${formatCoords(center.lat, center.lng)}`}
-              {weather && ` · ${getPressureTrendLabel(weather.pressureTrend)}`}
+            <div className="pointer-events-auto flex flex-wrap items-center gap-2 rounded-lg border border-slate-200/80 bg-white/85 px-2.5 py-1 font-mono text-[10px] text-slate-600 tabular-nums shadow-xs backdrop-blur-md dark:border-slate-700/80 dark:bg-slate-900/82 dark:text-slate-300">
+              <span>
+                {gps
+                  ? `${formatCoords(gps.lat, gps.lng)}${
+                      gps.accuracyMeters ? ` · ±${Math.round(gps.accuracyMeters)} m` : ''
+                    }`
+                  : gpsError || `Centro: ${formatCoords(center.lat, center.lng)}`}
+                {weather && ` · ${getPressureTrendLabel(weather.pressureTrend)}`}
+              </span>
+              {!gps && (gpsPermission === 'denied' || gpsIssue === 'disabled') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGpsPromptDismissed(false);
+                    if (gpsPermission === 'denied') {
+                      requestNativeAndroidPermissions();
+                    }
+                    startGpsWatch();
+                  }}
+                  className="font-sans text-[10px] font-semibold text-cyan-700 underline hover:text-cyan-800 dark:text-cyan-400"
+                >
+                  {gpsIssue === 'disabled' ? 'Ligar GPS' : 'Ativar GPS'}
+                </button>
+              )}
             </div>
 
             {/* Active Storm Alert Banner (Only rendered when real alerts exist) */}
@@ -1194,6 +1421,9 @@ export default function App() {
                   }}
                   onDeletePack={(id) => setPacks((prev) => prev.filter((p) => p.id !== id))}
                   onImportBackup={handleImportBackup}
+                  gpsPermission={gpsPermission}
+                  notificationPermission={notificationPermission}
+                  onRequestAllPermissions={handleRequestAllPermissions}
                 />
               )}
             </div>
@@ -1223,6 +1453,22 @@ export default function App() {
           sourceLabel={pendingSaveRoute === 'recorded' ? 'Gravação GPS' : 'Rota desenhada'}
           onSave={handleSaveRouteModal}
           onClose={() => setPendingSaveRoute(null)}
+        />
+      )}
+
+      {/* GPS Disabled / Permission Prompt Message */}
+      {!gps && gpsIssue && !gpsPromptDismissed && (
+        <GpsPromptDialog
+          issue={gpsIssue}
+          onRetry={() => {
+            setGpsPromptDismissed(false);
+            setGpsError('Verificando sinal de GPS…');
+            if (gpsIssue === 'denied') {
+              requestNativeAndroidPermissions();
+            }
+            startGpsWatch();
+          }}
+          onClose={() => setGpsPromptDismissed(true)}
         />
       )}
     </div>
