@@ -1,0 +1,6 @@
+{
+  "name": "Calha — Navegação Fluvial GPS",
+  "description": "Navegação fluvial por GPS com Google Maps, meteorologia em tempo real, alerta de tempestade, pressão atmosférica, fase da lua, régua de distância, registro de pontos de pesca, compartilhamento de rotas e modo offline.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
